@@ -1,0 +1,153 @@
+
+      - name: Fix Player Projection Sorcery
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("naoyatime/src/main/java/com/remake/projectionremake/naoya/NaoyaSpeedHandler.java")
+          s = p.read_text(encoding="utf-8")
+
+          def replace_once(text, old, new, label):
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f"Patch gagal: {label}, ditemukan {count} kali. Build dibatalkan."
+                  )
+              return text.replace(old, new, 1)
+
+          # Tambahkan import yang diperlukan.
+          s = replace_once(
+              s,
+              "import net.mcreator.jujutsucraft.init.JujutsucraftModMobEffects;\n",
+              "import net.mcreator.jujutsucraft.init.JujutsucraftModMobEffects;\n"
+              "import net.mcreator.jujutsucraft.network.JujutsucraftModVariables;\n",
+              "JujutsuCraft capability import"
+          )
+
+          s = replace_once(
+              s,
+              "import net.minecraft.server.level.ServerLevel;\n",
+              "import net.minecraft.server.level.ServerLevel;\n"
+              "import net.minecraft.server.level.ServerPlayer;\n",
+              "ServerPlayer import"
+          )
+
+          # Ganti deteksi Projection Sorcery.
+          start_marker = (
+              "    @SubscribeEvent\n"
+              "    public static void onEffectAdded(MobEffectEvent.Added e) {"
+          )
+          end_marker = "    // ---------------------------------------------------------------- state machine"
+
+          start = s.find(start_marker)
+          end = s.find(end_marker, start)
+
+          if start < 0 or end < 0:
+              raise SystemExit("Method onEffectAdded tidak ditemukan.")
+
+          new_method = """    @SubscribeEvent
+          public static void onEffectAdded(MobEffectEvent.Added e) {
+              LivingEntity victim = e.getEntity();
+              if (victim.level().isClientSide) return;
+              if (e.getEffectInstance().getEffect() != JujutsucraftModMobEffects.PROJECTION_SORCERY.get()) return;
+
+              // Deteksi pemain yang sedang mengaktifkan Projection Sorcery.
+              // JujutsuCraft v52 memberikan efek kepada target sebelum skill direset.
+              List<ServerPlayer> casters = victim.level().getEntitiesOfClass(
+                      ServerPlayer.class,
+                      victim.getBoundingBox().inflate(40.0D),
+                      player -> isNaoyaPlayer(player)
+                              && Math.abs(player.getPersistentData().getDouble("skill") - 1905.0D) < 0.001D);
+
+              casters.stream()
+                      .min(Comparator.comparingDouble(player -> player.distanceToSqr(victim)))
+                      .ifPresent(player -> addStacks(player, NaoyaTimeConfig.STACKS_PER_PS.get()));
+
+              // Pertahankan sistem Naoya NPC yang sudah ada.
+              if (victim instanceof ZeninNaoyaEntity) return;
+
+              List<ZeninNaoyaEntity> candidates = victim.level().getEntitiesOfClass(
+                      ZeninNaoyaEntity.class,
+                      victim.getBoundingBox().inflate(10.0D),
+                      n -> n.isAlive() && n.getTarget() == victim);
+
+              candidates.stream()
+                      .min(Comparator.comparingDouble(n -> n.distanceToSqr(victim)))
+                      .ifPresent(n -> addStacks(n, NaoyaTimeConfig.STACKS_PER_PS.get()));
+          }
+
+          private static boolean isNaoyaPlayer(ServerPlayer player) {
+              return player.getCapability(
+                      JujutsucraftModVariables.PLAYER_VARIABLES_CAPABILITY, null)
+                      .map(vars -> vars.PlayerCurseTechnique == 19.0D
+                              || (vars.SecondTechnique && vars.PlayerCurseTechnique2 == 19.0D))
+                      .orElse(false);
+          }
+
+          """
+
+          s = s[:start] + new_method + s[end:]
+
+          # Izinkan sistem stack bekerja pada pemain maupun NPC.
+          s = replace_once(
+              s,
+              "public static void addStacks(ZeninNaoyaEntity naoya, int amount) {",
+              "public static void addStacks(LivingEntity naoya, int amount) {",
+              "addStacks parameter"
+          )
+
+          s = replace_once(
+              s,
+              "private static void enterTopSpeed(ZeninNaoyaEntity naoya, CompoundTag d) {",
+              "private static void enterTopSpeed(LivingEntity naoya, CompoundTag d) {",
+              "enterTopSpeed parameter"
+          )
+
+          old_tick = """        if (!(e.getEntity() instanceof ZeninNaoyaEntity naoya) || naoya.level().isClientSide) return;
+
+                  CompoundTag d = naoya.getPersistentData();
+                  int stack = d.getInt(K_STACK);
+                  int top = d.getInt(K_TOP);
+          """
+
+          new_tick = """        LivingEntity naoya = e.getEntity();
+                  if (naoya.level().isClientSide) return;
+
+                  CompoundTag d = naoya.getPersistentData();
+                  int stack = d.getInt(K_STACK);
+                  int top = d.getInt(K_TOP);
+
+                  boolean npcNaoya = naoya instanceof ZeninNaoyaEntity;
+                  boolean trackedPlayer = false;
+
+                  if (naoya instanceof ServerPlayer player) {
+                      AttributeInstance speedAttribute = naoya.getAttribute(Attributes.MOVEMENT_SPEED);
+                      boolean hasSpeedModifier = speedAttribute != null
+                              && speedAttribute.getModifier(SPEED_MODIFIER_ID) != null;
+
+                      trackedPlayer = isNaoyaPlayer(player)
+                              || stack > 0 || top > 0 || hasSpeedModifier;
+                  }
+
+                  if (!npcNaoya && !trackedPlayer) return;
+          """
+
+          s = replace_once(s, old_tick, new_tick, "LivingTickEvent player support")
+
+          # Hindari NullPointerException saat membersihkan modifier.
+          old_cleanup = """            if (naoya.getAttribute(Attributes.MOVEMENT_SPEED).getModifier(SPEED_MODIFIER_ID) != null) {
+                          refreshModifier(naoya, d);
+                      }
+          """
+
+          new_cleanup = """            AttributeInstance speedAttribute = naoya.getAttribute(Attributes.MOVEMENT_SPEED);
+                      if (speedAttribute != null && speedAttribute.getModifier(SPEED_MODIFIER_ID) != null) {
+                          refreshModifier(naoya, d);
+                      }
+          """
+
+          s = replace_once(s, old_cleanup, new_cleanup, "speed modifier cleanup")
+
+          p.write_text(s, encoding="utf-8")
+          print("Player Projection Sorcery patch berhasil diterapkan.")
+          PY
